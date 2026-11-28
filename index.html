@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>あおりハイウェイ</title>
+<meta name="description" content="現実では絶対ダメなあおり運転を、ゲームの中でだけ思いきりやれるストレス発散ドライブゲーム。">
+<link rel="stylesheet" href="css/style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "./vendor/three/three.module.js",
+  "three/addons/": "./vendor/three/addons/"
+} }
+</script>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<!-- 読み込み中 -->
+<div id="loading"><div class="spin"></div><div>読み込み中…</div></div>
+
+<!-- ガレージ（車選び） -->
+<section id="garage" class="hidden">
+  <header class="g-head">
+    <h1>あおり<span>ハイウェイ</span></h1>
+    <p class="g-note">※ ゲームの中だけの話。現実のあおり運転は犯罪です。</p>
+  </header>
+  <div class="g-panel">
+    <div class="g-sec">
+      <h2>車種</h2>
+      <div id="types" class="chips"></div>
+      <div id="type-desc" class="desc"></div>
+      <div id="stats" class="stats"></div>
+    </div>
+    <div class="g-sec">
+      <h2>色</h2>
+      <div id="colors" class="swatches"></div>
+      <div class="row">
+        <label class="custom">自由に選ぶ <input type="color" id="color-pick" value="#b0101a"></label>
+        <div id="finishes" class="chips small"></div>
+      </div>
+    </div>
+    <div class="g-sec two">
+      <div>
+        <h2>時間</h2>
+        <div id="times" class="chips small"></div>
+      </div>
+      <div>
+        <h2>天気</h2>
+        <div id="weathers" class="chips small"></div>
+      </div>
+    </div>
+    <div class="g-sec">
+      <h2>画質</h2>
+      <div id="qualities" class="chips small"></div>
+    </div>
+    <div class="g-foot">
+      <div id="best"></div>
+      <button id="btn-start" class="primary">出発する ▶</button>
+    </div>
+    <details class="howto">
+      <summary>遊び方</summary>
+      <ul>
+        <li>前の車にピッタリくっつくと<b>圧ゲージ</b>がたまる。近いほど速い。</li>
+        <li><b>クラクション</b>と<b>パッシング</b>で圧が倍増。トラックやSUVは威圧感が強い。</li>
+        <li>ゲージが満タンになると相手が<b>屈服</b>して道を譲る。屈服させた台数がスコア。</li>
+        <li>ときどき<b>パトカー</b>が来る。真後ろに張り付かれると逮捕。45秒逃げ切るか、引き離せばOK。</li>
+        <li>ぶつかりすぎると廃車。キレやすい相手は急ブレーキで仕返ししてくる。</li>
+        <li class="pc-only">操作：↑/W アクセル、↓/S ブレーキ、←→/AD ハンドル、Space/H クラクション、F/Shift パッシング、V 視点、P 一時停止</li>
+        <li class="touch-only">操作：左側を指で左右にスライドしてハンドル。右側のペダルでアクセル・ブレーキ。</li>
+      </ul>
+    </details>
+  </div>
+</section>
+
+<!-- プレイ中の表示 -->
+<section id="hud" class="hidden">
+  <div id="vignette"></div>
+  <div id="hitflash"></div>
+  <div id="rec" class="hidden">
+    <div class="rec-top"><span class="dot"></span> REC <span id="rec-time"></span></div>
+    <div class="rec-label">前の車のドライブレコーダー（後方カメラ）</div>
+    <div id="rec-none" class="hidden">前に車がいないよ</div>
+  </div>
+
+  <div id="score"><div class="label">屈服させた車</div><div><b id="score-n">0</b><span>台</span></div>
+    <div id="dmg"><span>ダメージ</span><div class="bar"><i id="dmg-bar"></i></div></div>
+  </div>
+
+  <div id="police" class="hidden">
+    <div class="p-head">🚨 パトカー <span id="p-dist"></span></div>
+    <div class="bar"><i id="p-bar"></i></div>
+    <div class="p-sub"><span>逮捕ゲージ</span><span id="p-time"></span></div>
+  </div>
+
+  <div id="target" class="hidden">
+    <span id="t-face"></span>
+    <div class="t-body">
+      <div class="t-row"><span id="t-name"></span><span id="t-gap"></span></div>
+      <div class="bar"><i id="t-bar"></i></div>
+    </div>
+    <b id="t-pct"></b>
+  </div>
+
+  <div id="msgs"></div>
+
+  <div id="topbtns">
+    <button id="btn-view">📷 追従</button>
+    <button id="btn-pause">⏸</button>
+  </div>
+
+  <div id="meter"><b id="speed-n">0</b><span>km/h</span><em id="gear-n"></em></div>
+
+  <div id="controls">
+    <div id="steer-zone">
+      <div id="steer-hint">← 指でスライドしてハンドル →</div>
+      <div id="steer-base"><div id="steer-knob"></div></div>
+    </div>
+    <div id="pedals">
+      <div class="btns">
+        <button id="btn-horn">📯<small>クラクション</small></button>
+        <button id="btn-flash">💡<small>パッシング</small></button>
+      </div>
+      <div class="pedal-row">
+        <button id="btn-brake" class="pedal brake">ブレーキ</button>
+        <button id="btn-gas" class="pedal gas">アクセル</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 一時停止 -->
+<section id="pause" class="overlay hidden">
+  <div class="card">
+    <h2>一時停止中</h2>
+    <button id="btn-resume" class="primary">続ける</button>
+    <button id="btn-mute">🔊 音あり</button>
+    <button id="btn-quit">ガレージに戻る</button>
+  </div>
+</section>
+
+<!-- ゲームオーバー -->
+<section id="gameover" class="overlay hidden">
+  <div class="card">
+    <h2 id="go-title"></h2>
+    <p id="go-sub"></p>
+    <div class="go-score"><span>屈服させた車</span><b id="go-score">0</b><span>台</span></div>
+    <div id="go-best"></div>
+    <div id="go-stats"></div>
+    <button id="btn-retry" class="primary">もう一回</button>
+    <button id="btn-garage">車を選びなおす</button>
+  </div>
+</section>
+
+<div id="rotate-hint" class="hidden">📱 横向きにすると遊びやすいよ</div>
+<div id="error" class="hidden"></div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
