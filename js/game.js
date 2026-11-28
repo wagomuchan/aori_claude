@@ -216,6 +216,7 @@ export class Game {
     const p = this.player;
     this.stats.time += dt;
 
+    for (const v of this.vehicles) { v.ps = v.s; v.pd = v.d; }
     this.updatePlayer(dt, inp);
     this.updateAori(dt, inp);
     for (const v of this.vehicles) if (v.kind !== 'player') this.updateAI(v, dt);
@@ -417,6 +418,10 @@ export class Game {
     n.thinkT = isPolice ? 0.25 : 1 + Math.random() * 1.5;
     if (isPolice) { this.policeLaneLogic(n, lead, gap); return; }
     if (n.lane === -1) return; // 路肩で止まりかけの車
+    if (n.lane >= 0 && Math.abs(n.d - LANES[n.lane]) > 0.3) {
+      if (this.laneFree(n, LANES[n.lane], 8, 12)) this.startLaneChange(n, LANES[n.lane], 1.6);
+      return;
+    }
     // パトカーに道を譲る
     const pc = this.police;
     if (pc && pc.active && pc.s < n.s && n.s - pc.s < 40 && Math.abs(pc.d - n.d) < 2 && Math.random() < 0.5) {
@@ -502,55 +507,133 @@ export class Game {
 
   collisions(dt) {
     const p = this.player;
-    for (const o of this.vehicles) {
-      if (o === p) continue;
-      const ds = o.s - p.s, dd = o.d - p.d;
-      const ox = (o.L + p.L) / 2 - Math.abs(ds);
-      const oy = (o.W + p.W) / 2 - Math.abs(dd);
-      if (ox <= 0 || oy <= 0) continue;
-      const massP = p.def.armor, massO = o.def.armor;
-      if (ox / (o.L + p.L) < oy / (o.W + p.W)) {
-        // 前後の衝突
-        const front = ds > 0; // 相手が前
-        const rel = front ? p.v - o.v : o.v - p.v;
-        const sep = ox + 0.05;
-        if (front) { p.s -= sep * 0.7; o.s += sep * 0.3; } else { p.s += sep * 0.7; o.s -= sep * 0.3; }
-        if (rel > 0) {
-          const k = massO / (massP + massO);
-          const vp = p.v, vo = o.v;
-          p.v = front ? vp - rel * k * 1.1 : vp + rel * k * 0.9;
-          o.v = front ? vo + rel * (1 - k) * 0.9 : vo - rel * (1 - k) * 1.1;
-          p.v = Math.max(0, p.v); o.v = Math.max(0, o.v);
-          if (rel > 1.5 && !this.rearCD) {
-            this.rearCD = 0.5;
-            this.hit(Math.min(40, rel * 2.2), 1);
-            this.sound.crash(rel / 10);
-            this.stats.crashes++;
-            if (o.kind === 'npc') { o.pressure = Math.min(100, o.pressure + 25); o.car.setHazard(true); o.hazardT = 3; }
-            if (o.kind === 'police' && o.active) this.arrest = Math.min(0.99, this.arrest + 0.35);
-          }
+    // 何台かに同時に当たったときの押し合いを解消するため、数回くり返す
+    for (let pass = 0; pass < 3; pass++) {
+      let any = false;
+      for (const o of this.vehicles) {
+        if (o === p) continue;
+        if (this.resolvePlayerHit(p, o, pass === 0)) any = true;
+      }
+      if (!any) break;
+    }
+    this.separateNPCs();
+    if (this.sideCD) this.sideCD = Math.max(0, this.sideCD - dt);
+    if (this.rearCD) this.rearCD = Math.max(0, this.rearCD - dt);
+  }
+
+  // 前後・左右のどちら向きの衝突かは「1ステップ前にどちら向きに離れていたか」で決める。
+  // 押し出す向きも1ステップ前の位置関係から決めるので、めり込んでも反対側へワープしない。
+  collisionAxis(a, b) {
+    const pds = (b.ps ?? b.s) - (a.ps ?? a.s), pdd = (b.pd ?? b.d) - (a.pd ?? a.d);
+    const wasApartS = Math.abs(pds) >= (a.L + b.L) / 2 - 0.02;
+    const wasApartD = Math.abs(pdd) >= (a.W + b.W) / 2 - 0.02;
+    const ds = b.s - a.s, dd = b.d - a.d;
+    let axis;
+    if (wasApartD && !wasApartS) axis = 'd';
+    else if (wasApartS && !wasApartD) axis = 's';
+    else {
+      const ox = (a.L + b.L) / 2 - Math.abs(ds), oy = (a.W + b.W) / 2 - Math.abs(dd);
+      axis = ox / (a.L + b.L) < oy / (a.W + b.W) ? 's' : 'd';
+    }
+    const sgnS = Math.sign(wasApartS ? pds : ds) || 1;
+    const sgnD = Math.sign(wasApartD ? pdd : dd) || 1;
+    return { axis, sgnS, sgnD };
+  }
+
+  resolvePlayerHit(p, o, effects) {
+    const ds = o.s - p.s, dd = o.d - p.d;
+    const ox = (o.L + p.L) / 2 - Math.abs(ds);
+    const oy = (o.W + p.W) / 2 - Math.abs(dd);
+    if (ox <= 0 || oy <= 0) return false;
+    const massP = p.def.armor, massO = o.def.armor;
+    const { axis, sgnS, sgnD } = this.collisionAxis(p, o);
+    if (axis === 's') {
+      // 前後の衝突（sgnS>0 なら相手が前）
+      const front = sgnS > 0;
+      const pen = (o.L + p.L) / 2 - sgnS * ds;   // 正しい向きで測っためり込み量
+      const sep = pen + 0.05;
+      p.s -= sgnS * sep * 0.7; o.s += sgnS * sep * 0.3;
+      const rel = front ? p.v - o.v : o.v - p.v;
+      if (rel > 0) {
+        const k = massO / (massP + massO);
+        const vp = p.v, vo = o.v;
+        p.v = Math.max(0, front ? vp - rel * k * 1.1 : vp + rel * k * 0.9);
+        o.v = Math.max(0, front ? vo + rel * (1 - k) * 0.9 : vo - rel * (1 - k) * 1.1);
+        if (effects && rel > 1.5 && !this.rearCD) {
+          this.rearCD = 0.5;
+          this.hit(Math.min(40, rel * 2.2), 1);
+          this.sound.crash(rel / 10);
+          this.stats.crashes++;
+          if (o.kind === 'npc') { o.pressure = Math.min(100, o.pressure + 25); o.car.setHazard(true); o.hazardT = 3; }
+          if (o.kind === 'police' && o.active) this.arrest = Math.min(0.99, this.arrest + 0.35);
         }
-      } else {
-        // 横の接触
-        const side = Math.sign(dd) || 1;
-        const sep = oy + 0.05;
-        p.d -= side * sep * 0.7;
-        o.d += side * sep * 0.3;
-        if (o.laneT !== undefined) { o.laneFrom = o.d; o.laneTo = o.d; o.laneT = 1; o.lane = this.nearestLane(o.d); this.startLaneChange(o, LANES[o.lane], 1.5); }
-        const latV = Math.abs(p.v * Math.sin(p.psi));
-        p.psi *= -0.3;
-        p.v *= 0.97;
-        if (!this.sideCD) {
-          this.hit(1.5 + latV * 2.5, 2);
-          this.sound.crash(0.4);
-          this.sideCD = 0.4;
-          if (o.kind === 'npc') { o.pressure = Math.min(100, o.pressure + 20); if (o.honkCD <= 0) { this.sound.honkBack(1); o.honkCD = 2; } }
-          if (o.kind === 'police' && o.active) this.arrest = Math.min(0.99, this.arrest + 0.25);
+      }
+      // ぶつかった相手の車線変更はやめさせる（めり込み続けないように）
+      if (o.laneT !== undefined && o.laneT < 1) { o.laneFrom = o.laneTo = o.d; o.laneT = 1; }
+    } else {
+      // 横の接触（sgnD>0 なら相手が右）
+      const pen = (o.W + p.W) / 2 - sgnD * dd;
+      const sep = pen + 0.05;
+      // ガードレールに押しつけられているときは、相手の方を全部押し戻す
+      const lim = RAIL - 0.2 - p.W / 2;
+      const atWall = Math.abs(p.d) >= lim - 0.02 && Math.sign(p.d) === -sgnD;
+      const kp = atWall ? 0 : 0.7;
+      p.d -= sgnD * sep * kp;
+      o.d += sgnD * sep * (1 - kp);
+      p.d = THREE.MathUtils.clamp(p.d, -lim, lim);
+      if (o.laneT !== undefined) this.steerAway(o, p, sgnD);
+      const latV = Math.abs(p.v * Math.sin(p.psi));
+      if (Math.sign(p.psi) === sgnD) p.psi *= -0.3;
+      p.v *= 0.97;
+      if (effects && !this.sideCD) {
+        this.hit(1.5 + latV * 2.5, 2);
+        this.sound.crash(0.4);
+        this.sideCD = 0.4;
+        if (o.kind === 'npc') { o.pressure = Math.min(100, o.pressure + 20); if (o.honkCD <= 0) { this.sound.honkBack(1); o.honkCD = 2; } }
+        if (o.kind === 'police' && o.active) this.arrest = Math.min(0.99, this.arrest + 0.25);
+      }
+    }
+    return true;
+  }
+
+  // 横から当たられた車は、相手から離れる側の車線（なければ路肩）へ逃げる
+  steerAway(o, p, side) {
+    const minGap = (o.W + p.W) / 2 + 0.3;
+    const cands = [...LANES, -6.4].filter(c => (c - p.d) * side >= minGap).sort((a, b) => Math.abs(a - o.d) - Math.abs(b - o.d));
+    o.laneFrom = o.laneTo = o.d; o.laneT = 1;
+    if (cands.length) {
+      const t = cands[0];
+      if (Math.abs(t - o.d) > 0.05) this.startLaneChange(o, t, Math.max(0.8, Math.abs(t - o.d) / 2.5));
+      if (o.kind === 'npc' || o.kind === 'police') o.lane = t < -5 ? -1 : this.nearestLane(t);
+    }
+    o.thinkT = Math.max(o.thinkT || 0, 1.5);
+  }
+
+  // 一般車どうし・パトカーが重ならないようにする（ダメージなし）
+  separateNPCs() {
+    const vs = this.vehicles;
+    for (let i = 0; i < vs.length; i++) {
+      const a = vs[i];
+      if (a.kind === 'player') continue;
+      for (let j = i + 1; j < vs.length; j++) {
+        const b = vs[j];
+        if (b.kind === 'player') continue;
+        const ds = b.s - a.s, dd = b.d - a.d;
+        const ox = (a.L + b.L) / 2 - Math.abs(ds), oy = (a.W + b.W) / 2 - Math.abs(dd);
+        if (ox <= 0 || oy <= 0) continue;
+        const { axis, sgnS, sgnD } = this.collisionAxis(a, b);
+        if (axis === 's') {
+          const pen = (a.L + b.L) / 2 - sgnS * ds + 0.05;
+          a.s -= sgnS * pen * 0.5; b.s += sgnS * pen * 0.5;
+          const back = sgnS > 0 ? a : b, fwd = sgnS > 0 ? b : a;
+          back.v = Math.min(back.v, fwd.v);
+        } else {
+          const pen = (a.W + b.W) / 2 - sgnD * dd + 0.05;
+          a.d -= sgnD * pen * 0.5; b.d += sgnD * pen * 0.5;
+          for (const c of [a, b]) if (c.laneT < 1) { c.laneFrom = c.laneTo = c.d; c.laneT = 1; }
         }
       }
     }
-    if (this.sideCD) this.sideCD = Math.max(0, this.sideCD - dt);
-    if (this.rearCD) this.rearCD = Math.max(0, this.rearCD - dt);
   }
 
   manageTraffic() {
