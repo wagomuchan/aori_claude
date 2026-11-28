@@ -100,6 +100,17 @@ function merge(list) {
   return mergeGeometries(clean, false);
 }
 
+function deformX(geo, scaleFn) {
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    pos.setX(i, x * scaleFn(y, z));
+  }
+  pos.needsUpdate = true;
+  geo.computeVertexNormals();
+  return geo;
+}
+
 // ---------- 乗用車 ----------
 function buildCarGeometry(t) {
   const { L, W, H, c, wb, R, xOff, hf, hb, hr, ws, rf, rr, rb, cabW, hatch } = t;
@@ -109,6 +120,19 @@ function buildCarGeometry(t) {
   const Ra = R + 0.07 + b;
   const yb = c + b;
   const del = Math.asin(Math.min(0.99, (R - yb) / Ra));
+
+  const halfL = L / 2;
+  const yMid = c + (hb - c) * 0.45;
+  const endZScale = (z) => {
+    const distEnd = Math.max(0, halfL - Math.abs(z));
+    const endT = Math.max(0, 1 - distEnd / 0.5);
+    return 1 - 0.08 * endT * endT;
+  };
+  const bodyScaleX = (y, z) => {
+    const ty = THREE.MathUtils.clamp((y - yMid) / (hb - yMid), 0, 1);
+    const tb = THREE.MathUtils.clamp((yMid - y) / (yMid - c), 0, 1);
+    return endZScale(z) * (1 - 0.05 * ty * ty - 0.02 * tb * tb);
+  };
 
   // 下半分のボディ（横から見た形）
   const s = new THREE.Shape();
@@ -133,11 +157,15 @@ function buildCarGeometry(t) {
     s.quadraticCurveTo(rx, hr - b, rx, hr - b - 0.1);
   }
   s.lineTo(rx, yb + 0.22);
-  const body = extrudeSide(s, W, b, 4);
+  const body = deformX(extrudeSide(s, W, b, 4), bodyScaleX);
 
   // キャビン（窓の部分）
   const cw = W * cabW;
   const yb2 = hb - 0.06;
+  const cabinScaleX = (y, z) => {
+    const ty = THREE.MathUtils.clamp((y - yb2) / (H - yb2), 0, 1);
+    return endZScale(z) * (1 - 0.15 * ty);
+  };
   const wsBase = L / 2 - ws, roofF = L / 2 - rf, roofR = -L / 2 + rr, rbx = -L / 2 + rb;
   const g = new THREE.Shape();
   const bc = 0.04;
@@ -146,7 +174,7 @@ function buildCarGeometry(t) {
   g.quadraticCurveTo(roofF + (wsBase - roofF) * 0.25, H - bc - 0.02, roofF, H - bc);
   g.quadraticCurveTo((roofF + roofR) / 2, H - bc + 0.03, roofR, H - bc);
   g.quadraticCurveTo(rbx + (roofR - rbx) * 0.2, H - bc - 0.03, rbx + (hatch ? 0.02 : 0), yb2);
-  const cabin = extrudeSide(g, cw, bc, 3);
+  const cabin = deformX(extrudeSide(g, cw, bc, 3), cabinScaleX);
 
   // 屋根（ボディ色）
   const rs = new THREE.Shape();
@@ -156,40 +184,77 @@ function buildCarGeometry(t) {
   rs.quadraticCurveTo(rF + 0.02, H + 0.0, rF - 0.08, H + 0.005);
   rs.quadraticCurveTo((rF + rR) / 2, H + 0.035, rR + 0.06, H + 0.005);
   rs.quadraticCurveTo(rR - 0.02, H, rR, H - 0.07);
-  const roof = extrudeSide(rs, cw + 0.03, 0.02, 2);
+  const roof = deformX(extrudeSide(rs, cw + 0.03, 0.02, 2), cabinScaleX);
 
   // ピラー
   const hz = cw / 2 + 0.015;
   const zA = (x) => -x;   // 形状x → ローカルZ
   const pillars = [];
   for (const sx of [-1, 1]) {
-    pillars.push(strut(new THREE.Vector3(sx * hz, yb2, zA(wsBase - 0.03)), new THREE.Vector3(sx * hz, H - 0.04, zA(roofF - 0.02)), 0.09, 0.05));
-    pillars.push(strut(new THREE.Vector3(sx * hz, yb2, zA(rbx + 0.05)), new THREE.Vector3(sx * hz, H - 0.04, zA(roofR + 0.06)), hatch ? 0.12 : 0.22, 0.05));
+    pillars.push(deformX(strut(new THREE.Vector3(sx * hz, yb2, zA(wsBase - 0.03)), new THREE.Vector3(sx * hz, H - 0.04, zA(roofF - 0.02)), 0.09, 0.05), cabinScaleX));
+    pillars.push(deformX(strut(new THREE.Vector3(sx * hz, yb2, zA(rbx + 0.05)), new THREE.Vector3(sx * hz, H - 0.04, zA(roofR + 0.06)), hatch ? 0.12 : 0.22, 0.05), cabinScaleX));
   }
   // ミラー
   const mirrorY = hb + 0.12, mirrorZ = zA(wsBase - 0.18);
-  const mirrors = [-1, 1].flatMap(sx => [box(0.18, 0.11, 0.08, sx * (W / 2 + 0.02), mirrorY + 0.03, mirrorZ, 0, sx * 0.25, 0), box(0.1, 0.04, 0.05, sx * (W / 2 - 0.05), mirrorY - 0.03, mirrorZ)]);
+  const mirrorBaseX = (W / 2) * bodyScaleX(hb, mirrorZ);
+  const mirrors = [-1, 1].flatMap(sx => [
+    box(0.17, 0.10, 0.08, sx * (mirrorBaseX + 0.07), mirrorY + 0.02, mirrorZ, 0, sx * 0.25, 0),
+    box(0.14, 0.04, 0.05, sx * (mirrorBaseX - 0.01), mirrorY - 0.04, mirrorZ),
+  ]);
 
   const paint = merge([body, roof, ...pillars, ...mirrors]);
 
-  // 黒い部品：Bピラー、グリル、バンパー下、窓枠
+  // 黒い部品：Bピラー、グリル、下部エアインテーク、バンパー下、ドア分割線、シャークフィンアンテナ
   const midZ = zA((wsBase + rbx) / 2 + 0.1);
+  const fogY = Math.min(c + 0.25, hf - 0.29);
+  const doorBottom = c + 0.14, doorTop = hb - 0.06;
+  const doorH = Math.max(0.1, doorTop - doorBottom);
+  const doorY = (doorBottom + doorTop) / 2;
+  const zDoorF = Math.max(zA(wsBase), -(xf - Ra) + 0.05);
+  const doorSeams = [-1, 1].flatMap(sx => [zDoorF, midZ].map(dz => {
+    const seam = new THREE.BoxGeometry(0.006, doorH, 0.006, 1, 6, 1);
+    seam.translate(sx * (W / 2 + 0.005), doorY, dz);
+    return deformX(seam.toNonIndexed(), bodyScaleX);
+  }));
+  const antX = roofR + 0.22;
+  const fin = new THREE.Shape();
+  fin.moveTo(antX - 0.085, H - 0.01);
+  fin.lineTo(antX + 0.085, H - 0.01);
+  fin.lineTo(antX + 0.085, H + 0.005);
+  fin.quadraticCurveTo(antX - 0.01, H + 0.045, antX - 0.065, H + 0.072);
+  fin.lineTo(antX - 0.085, H + 0.065);
+  fin.lineTo(antX - 0.085, H - 0.01);
+  const antenna = extrudeSide(fin, 0.036, 0.006, 1);
+
   const trim = merge([
-    ...[-1, 1].map(sx => box(0.03, (H - yb2) * 0.82, 0.12, sx * (cw / 2 + 0.012), (yb2 + H) / 2 - 0.02, midZ)),
-    box(W * 0.46, 0.17, 0.06, 0, hf - 0.28, -L / 2 + 0.01),                      // グリル
-    box(W * 0.85, 0.09, 0.08, 0, c + 0.13, -L / 2 + 0.03),                        // 前バンパー下
-    box(W * 0.85, 0.1, 0.08, 0, c + 0.16, L / 2 - 0.03),                          // 後バンパー下
-    ...[-1, 1].map(sx => box(0.02, 0.03, wb * 0.95, sx * (W / 2 + 0.005), c + 0.09, -xOff)), // サイドステップ
+    ...[-1, 1].map(sx => deformX(box(0.03, (H - yb2) * 0.82, 0.12, sx * (cw / 2 + 0.012), (yb2 + H) / 2 - 0.02, midZ), cabinScaleX)),
+    box(W * 0.46, 0.14, 0.05, 0, hf - 0.23, -L / 2 + 0.024),                       // グリル
+    box(W * 0.52, 0.15, 0.05, 0, c + 0.27, -L / 2 + 0.023),                        // 下部エアインテーク（ナンバー周り）
+    ...[-1, 1].map(sx => box(W * 0.15, 0.10, 0.05, sx * W * 0.33, fogY, -L / 2 + 0.026, 0, -sx * 0.12, 0)), // 左右インテーク
+    box(W * 0.78, 0.08, 0.07, 0, c + 0.13, -L / 2 + 0.035),                        // 前バンパー下
+    box(W * 0.78, 0.1, 0.08, 0, c + 0.16, L / 2 - 0.035),                          // 後バンパー下
+    ...[-1, 1].map(sx => box(0.02, 0.03, wb * 0.95, sx * ((W / 2) * bodyScaleX(c + 0.09, -xOff) + 0.004), c + 0.09, -xOff)), // サイドステップ
+    ...doorSeams,
+    antenna,
   ]);
+  const handleY = hb - 0.12;
   const chrome = merge([
-    ...[-1, 1].flatMap(sx => [box(0.03, 0.025, 0.14, sx * (W / 2 + 0.01), hb - 0.12, midZ - 0.4), box(0.03, 0.025, 0.14, sx * (W / 2 + 0.01), hb - 0.12, midZ + 0.55)]),
+    ...[-1, 1].flatMap(sx => [midZ - 0.4, midZ + 0.55].map(hz2 =>
+      box(0.03, 0.025, 0.14, sx * ((W / 2) * bodyScaleX(handleY, hz2) + 0.008), handleY, hz2)
+    )),
   ]);
-  const head = merge([-1, 1].map(sx => box(W * 0.2, 0.1, 0.1, sx * W * 0.33, hf - 0.17, -L / 2 + 0.06, -0.15, 0, 0)));
+  const head = merge([
+    ...[-1, 1].map(sx => box(W * 0.2, 0.095, 0.09, sx * W * 0.31, hf - 0.17, -L / 2 + 0.055, -0.15, -sx * 0.1, 0)),
+    ...[-1, 1].map(sx => box(W * 0.07, 0.05, 0.05, sx * W * 0.33, fogY, -L / 2 + 0.022, 0, -sx * 0.12, 0)), // フォグランプ
+  ]);
   const tailY = (hatch ? hb : hr) - 0.17;
-  const tail = merge([-1, 1].map(sx => box(W * 0.24, 0.1, 0.06, sx * W * 0.34, tailY, L / 2 - 0.02)));
+  const tail = merge([
+    ...[-1, 1].map(sx => box(W * 0.25, 0.085, 0.055, sx * W * 0.29, tailY, L / 2 - 0.025, 0, sx * 0.08, 0)),
+    box(W * 0.56, 0.04, 0.05, 0, tailY + 0.022, L / 2 - 0.022),                    // 横長連結テールバー
+  ]);
   const amber = merge([
-    ...[-1, 1].map(sx => box(0.06, 0.06, 0.06, sx * W * 0.45, hf - 0.24, -L / 2 + 0.08)),
-    ...[-1, 1].map(sx => box(0.07, 0.06, 0.05, sx * W * 0.47, tailY - 0.09, L / 2 - 0.01)),
+    ...[-1, 1].map(sx => box(0.06, 0.055, 0.06, sx * W * 0.42, hf - 0.22, -L / 2 + 0.08, 0, -sx * 0.14, 0)),
+    ...[-1, 1].map(sx => box(0.07, 0.05, 0.05, sx * W * 0.42, tailY - 0.08, L / 2 - 0.02, 0, sx * 0.1, 0)),
   ]);
 
   return {
@@ -267,21 +332,46 @@ function getWheelGeometry(R, wide) {
   if (wheelGeo.has(key)) return wheelGeo.get(key);
   const tire = new THREE.CylinderGeometry(R, R, wide, 28, 1);
   tire.rotateZ(Math.PI / 2);
-  // ホイール（スポーク付き）
+  // ホイール（5本Y字スポーク＋外周リング）
   const parts = [];
   const rimR = R * 0.68;
-  const disc = new THREE.CylinderGeometry(rimR, rimR, wide + 0.012, 24, 1);
-  disc.rotateZ(Math.PI / 2);
-  parts.push(disc);
-  for (let i = 0; i < 6; i++) {
-    const sp = new THREE.BoxGeometry(wide * 0.3, rimR * 1.8, rimR * 0.22);
-    sp.rotateX(i * Math.PI / 6);
-    sp.translate(wide / 2 + 0.008, 0, 0);
-    parts.push(sp);
-    const sp2 = sp.clone(); sp2.translate(-wide - 0.016, 0, 0);
-    parts.push(sp2);
+  const spDepth = 0.026;
+  const sideX = wide / 2 + 0.002;
+  const y0 = rimR * 0.45, spread = 0.31;
+  const y1 = rimR * 0.98 * Math.cos(spread), z1 = rimR * 0.98 * Math.sin(spread);
+  const dy = y1 - y0, dz = z1 - rimR * 0.04;
+  const branchLen = Math.hypot(dy, dz);
+  const branchAng = Math.atan2(dz, dy);
+  for (let i = 0; i < 5; i++) {
+    const a = i * (Math.PI * 2 / 5);
+    const stem = new THREE.BoxGeometry(spDepth, rimR * 0.42, rimR * 0.22);
+    stem.translate(0, rimR * 0.32, 0);
+    stem.rotateX(a);
+    for (const sx of [-1, 1]) {
+      const s = stem.clone();
+      s.translate(sx * sideX, 0, 0);
+      parts.push(s);
+    }
+    for (const dir of [-1, 1]) {
+      const br = new THREE.BoxGeometry(spDepth, branchLen, rimR * 0.145);
+      br.rotateX(dir * branchAng);
+      br.translate(0, (y0 + y1) / 2, dir * (rimR * 0.04 + z1) / 2);
+      br.rotateX(a);
+      for (const sx of [-1, 1]) {
+        const b = br.clone();
+        b.translate(sx * sideX, 0, 0);
+        parts.push(b);
+      }
+    }
   }
-  const hub = new THREE.CylinderGeometry(rimR * 0.22, rimR * 0.22, wide + 0.04, 12);
+  for (const sx of [-1, 1]) {
+    const ring = new THREE.TorusGeometry(rimR, R * 0.048, 10, 28);
+    ring.rotateY(Math.PI / 2);
+    ring.scale(0.55, 1, 1);
+    ring.translate(sx * (wide / 2 + 0.005), 0, 0);
+    parts.push(ring);
+  }
+  const hub = new THREE.CylinderGeometry(rimR * 0.25, rimR * 0.25, wide + 0.034, 16);
   hub.rotateZ(Math.PI / 2);
   parts.push(hub);
   const rim = merge(parts);
@@ -305,7 +395,7 @@ export function createCar(type, color, finish, opts = {}) {
   group.add(body);
 
   const paint = opts.police ? paintMaterial('#0a0a0c', 'metallic') : paintMaterial(color, finish);
-  const tailMat = new THREE.MeshStandardMaterial({ color: 0x5a0000, roughness: 0.2, emissive: 0xff1010, emissiveIntensity: 0.4 });
+  const tailMat = new THREE.MeshStandardMaterial({ color: 0x2a0000, roughness: 0.15, metalness: 0.3, emissive: 0xff1a10, emissiveIntensity: 1.1 });
   const amberMat = new THREE.MeshStandardMaterial({ color: 0x5a3000, roughness: 0.2, emissive: 0xff8a00, emissiveIntensity: 0 });
   const headMat = headlightsOn ? m.headOn : m.headOff;
 
@@ -393,13 +483,13 @@ export function createCar(type, color, finish, opts = {}) {
     setBrake(on) {
       if (on === brake) return;
       brake = on;
-      tailMat.emissiveIntensity = on ? 5 : (headlightsOn ? 1.2 : 0.4);
+      tailMat.emissiveIntensity = on ? 5 : (headlightsOn ? 1.6 : 1.1);
     },
     setHazard(on) { hazard = on; if (!on) amberMat.emissiveIntensity = 0; },
     setBlink(dir) { blink = dir; },
     refreshLights() {
       api.setHeadlights(headlightsOn);
-      tailMat.emissiveIntensity = brake ? 5 : (headlightsOn ? 1.2 : 0.4);
+      tailMat.emissiveIntensity = brake ? 5 : (headlightsOn ? 1.6 : 1.1);
     },
     update(dt, speed, steer, accel, latAccel) {
       spinAngle -= speed * dt / t.R;
