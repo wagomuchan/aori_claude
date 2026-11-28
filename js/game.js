@@ -383,7 +383,7 @@ export class Game {
       if (L2.gap < gap) { lead = L2.car; gap = L2.gap; }
     }
     let v0 = n.desired;
-    let aMax = isPolice ? 9 : 1.8, bComf = isPolice ? 5 : 2.6, T = isPolice ? 0.25 : 1.25, s0 = isPolice ? 1.2 : 3;
+    let aMax = isPolice ? 9 : 1.8, bComf = isPolice ? 5 : 2.6, T = isPolice ? 0.12 : 1.25, s0 = isPolice ? 1.2 : 3;
     if (!isPolice && n.pressured) {
       // あおられると焦る
       if (n.pers === 'meek') v0 *= 1.12;
@@ -444,9 +444,16 @@ export class Game {
       const cand = [pc.lane - 1, pc.lane + 1].filter(l => l >= 0 && l <= 2).sort((a, b) => Math.abs(a - pl) - Math.abs(b - pl));
       for (const l of cand) if (this.laneFree(pc, LANES[l], 8, 22)) { this.startLaneChange(pc, LANES[l], 1.3); pc.lane = l; return; }
       if (pc.lane === 0 && this.laneFree(pc, -6.4, 6, 20)) { this.startLaneChange(pc, -6.4, 1.3); pc.lane = -1; return; }
-    } else if (pc.lane !== pl && Math.abs(pc.d - p.d) > 1.5) {
-      const l = pc.lane === -1 ? 0 : pc.lane + Math.sign(pl - pc.lane);
-      if (this.laneFree(pc, LANES[l], 6, 15)) { this.startLaneChange(pc, LANES[l], 1.3); pc.lane = l; }
+    } else if (Math.abs(pc.d - p.d) > 0.6) {
+      // 車線ではなく、プレイヤーの位置そのものを目指す（路肩や車線の間にいても追う）
+      const dist = p.s - pc.s;
+      let to = dist < 90 ? THREE.MathUtils.clamp(p.d, -6.6, 6.6) : LANES[pl];
+      // 一度に動くのは1車線ぶんまで
+      if (Math.abs(to - pc.d) > LANE_W) to = pc.d + Math.sign(to - pc.d) * LANE_W;
+      if (this.laneFree(pc, to, 5, 12)) {
+        this.startLaneChange(pc, to, Math.max(0.6, Math.abs(to - pc.d) / 3));
+        pc.lane = Math.abs(to) > 5.3 ? -1 : this.nearestLane(to);
+      }
     }
   }
 
@@ -462,7 +469,11 @@ export class Game {
     if (pc.active) {
       pc.chaseT += dt;
       const top = Math.max(150, p.def.topSpeed * 1.04) * KMH;
-      pc.desired = dist > 120 ? top * 1.06 : dist > 0 ? top : Math.max(p.v - 10 * KMH, 20 * KMH);
+      // 遠いときは全開、近づいたらプレイヤーの速度に合わせて真後ろにつく
+      const gapBehind0 = dist - (pc.L + p.L) / 2;
+      if (dist > 70) pc.desired = top * 1.06;
+      else if (gapBehind0 > -2) pc.desired = THREE.MathUtils.clamp(p.v + (gapBehind0 - 2.5) * 1.6, 0, top * 1.06);
+      else pc.desired = Math.max(0, p.v - 25 * KMH);   // 追い越してしまったら減速して後ろに戻る
       // 逮捕ゲージ
       const dd = Math.abs(pc.d - p.d);
       const gapBehind = dist - (pc.L + p.L) / 2;
