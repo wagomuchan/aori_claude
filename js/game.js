@@ -336,31 +336,41 @@ export class Game {
     if (prev && prev !== this.target) prev.pressured = 0;
   }
 
+  // ゲージ満タン → その場で屈服としてカウント。どける場所ができるまでは加速して逃げる。
   tryYield(n) {
-    if (n.yielding) return;
-    // 左へ（いちばん左の車線なら路肩へ）。だめなら右へ。
-    const opts = [];
-    if (n.lane === 0) opts.push(-6.4);
-    else opts.push(LANES[n.lane - 1]);
-    if (n.lane < 2) opts.push(LANES[n.lane + 1]);
-    if (n.lane === 0) opts.push(LANES[1]);
-    for (const d of opts) {
-      if (this.laneFree(n, d, 7, 10)) {
-        n.yielding = true;
-        n.yielded = true;
-        this.startLaneChange(n, d, 1.8);
-        n.lane = d < -5 ? -1 : this.nearestLane(d);
-        n.desired = n.baseDesired * (d < -5 ? 0.55 : 0.85);
-        n.car.setHazard(true);
-        n.hazardT = 2.4;
-        this.stats.yields++;
-        this.sound.win();
-        this.hud.yieldPopup(n, this.stats.yields);
-        return;
-      }
-    }
-    // 逃げ場がない → 焦って加速して逃げようとする
+    if (n.yielded) return;
+    n.yielded = true;
+    n.yieldPending = true;
+    n.yieldWait = 0;
+    n.car.setHazard(true);
+    n.hazardT = 999;
     n.desired = Math.max(n.desired, n.baseDesired * 1.25);
+    this.stats.yields++;
+    this.sound.win();
+    this.hud.yieldPopup(n, this.stats.yields);
+    this.attemptYieldMove(n);
+  }
+
+  attemptYieldMove(n) {
+    const p = this.player;
+    const left = n.lane === 0 ? -6.4 : n.lane > 0 ? LANES[n.lane - 1] : null;
+    const right = n.lane === 2 ? 6.4 : n.lane >= 0 ? LANES[n.lane + 1] : null;
+    // 基本は左へ。プレイヤーが左側にいるときは右へ。
+    const opts = (p.d < n.d - 1 ? [right, left] : [left, right]).filter(d => d !== null);
+    // 待つほど、狭いすき間でも入る
+    const back = Math.max(3, 7 - n.yieldWait * 2), front = Math.max(5, 10 - n.yieldWait * 2.5);
+    for (const d of opts) {
+      if (!this.laneFree(n, d, back, front)) continue;
+      this.startLaneChange(n, d, 1.5);
+      const shoulder = Math.abs(d) > 5;
+      n.lane = shoulder ? -1 : this.nearestLane(d);
+      n.desired = n.baseDesired * (shoulder ? 0.55 : 0.85);
+      n.hazardT = shoulder ? 999 : 2.4;
+      n.yieldPending = false;
+      n.yielding = true;
+      return true;
+    }
+    return false;
   }
 
   // ---------- 一般車とパトカーの動き ----------
@@ -374,7 +384,10 @@ export class Game {
       const vd = (n.d - prevD) / Math.max(dt, 1e-4);
       n.psi = Math.atan2(vd, Math.max(n.v, 1));
       n.lat = vd * 2;
-    } else { n.psi *= 0.9; n.lat = 0; }
+    } else {
+      n.psi *= 0.9; n.lat = 0;
+      if (n.yieldPending) { n.yieldWait += dt; this.attemptYieldMove(n); }
+    }
 
     // 前の車との間隔（IDM モデル）
     const L1 = this.leaderOf(n, n.d, 0.2);
@@ -415,8 +428,8 @@ export class Game {
     // 車線変更の判断
     n.thinkT -= dt;
     if (n.thinkT > 0 || n.laneT < 1) return;
-    n.thinkT = isPolice ? 0.25 : 1 + Math.random() * 1.5;
-    if (isPolice) { this.policeLaneLogic(n, lead, gap); return; }
+    n.thinkT = isPolice ? 0.2 : 1 + Math.random() * 1.5;
+    if (isPolice) { this.policeLaneLogic(n); return; }
     if (n.lane === -1) return; // 路肩で止まりかけの車
     if (n.lane >= 0 && Math.abs(n.d - LANES[n.lane]) > 0.3) {
       if (this.laneFree(n, LANES[n.lane], 8, 12)) this.startLaneChange(n, LANES[n.lane], 1.6);
@@ -424,9 +437,16 @@ export class Game {
     }
     // パトカーに道を譲る
     const pc = this.police;
-    if (pc && pc.active && pc.s < n.s && n.s - pc.s < 40 && Math.abs(pc.d - n.d) < 2 && Math.random() < 0.5) {
-      const to = n.lane > 0 ? n.lane - 1 : 1;
-      if (this.laneFree(n, LANES[to], 12, 12)) { this.startLaneChange(n, LANES[to], 2.4); n.lane = to; return; }
+    if (pc && pc.active && pc.s < n.s && n.s - pc.s < 70 && Math.abs(pc.d - n.d) < 2.2 && Math.random() < 0.85) {
+      // サイレンが後ろから来たら左へよける（いちばん左なら路肩へ）
+      const opts = n.lane > 0 ? [LANES[n.lane - 1], n.lane < 2 ? LANES[n.lane + 1] : null] : [-6.4, LANES[1]];
+      for (const d of opts) {
+        if (d === null || !this.laneFree(n, d, 8, 8)) continue;
+        this.startLaneChange(n, d, 1.8);
+        n.lane = Math.abs(d) > 5 ? -1 : this.nearestLane(d);
+        if (n.lane === -1) { n.desired = n.baseDesired * 0.6; n.car.setHazard(true); n.hazardT = 999; }
+        return;
+      }
     }
     // 遅い車を追い越す / 左に戻る
     if (lead && gap < 45 && lead.v < n.desired - 6 * KMH && n.lane < 2 && n.type !== 'truck' || (n.type === 'truck' && lead && gap < 30 && n.lane === 0 && lead.v < n.desired - 10 * KMH)) {
@@ -439,26 +459,38 @@ export class Game {
     }
   }
 
-  policeLaneLogic(pc, lead, gap) {
+  // パトカーのコース選び：5本のコース（左右の路肩＋3車線）を先まで見て、
+  // 「前が空いている」「プレイヤーに近い」コースを選ぶ。一度に動くのは1車線ぶんまで。
+  policeLaneLogic(pc) {
     const p = this.player;
     if (!pc.active) return;
-    const pl = this.nearestLane(p.d);
-    const blocked = lead && lead !== p && gap < 30;
-    if (blocked) {
-      // ふさがれている → 空いている隣の車線（または路肩）へ
-      const cand = [pc.lane - 1, pc.lane + 1].filter(l => l >= 0 && l <= 2).sort((a, b) => Math.abs(a - pl) - Math.abs(b - pl));
-      for (const l of cand) if (this.laneFree(pc, LANES[l], 8, 22)) { this.startLaneChange(pc, LANES[l], 1.3); pc.lane = l; return; }
-      if (pc.lane === 0 && this.laneFree(pc, -6.4, 6, 20)) { this.startLaneChange(pc, -6.4, 1.3); pc.lane = -1; return; }
-    } else if (Math.abs(pc.d - p.d) > 0.6) {
-      // 車線ではなく、プレイヤーの位置そのものを目指す（路肩や車線の間にいても追う）
-      const dist = p.s - pc.s;
-      let to = dist < 90 ? THREE.MathUtils.clamp(p.d, -6.6, 6.6) : LANES[pl];
-      // 一度に動くのは1車線ぶんまで
-      if (Math.abs(to - pc.d) > LANE_W) to = pc.d + Math.sign(to - pc.d) * LANE_W;
-      if (this.laneFree(pc, to, 5, 12)) {
-        this.startLaneChange(pc, to, Math.max(0.6, Math.abs(to - pc.d) / 3));
-        pc.lane = Math.abs(to) > 5.3 ? -1 : this.nearestLane(to);
+    const dist = p.s - pc.s;
+    const COURSES = [-6.4, LANES[0], LANES[1], LANES[2], 6.4];
+    // 目指す横位置：近いときはプレイヤーそのもの。前に出てしまったらプレイヤーの前をふさぐ。
+    const want = THREE.MathUtils.clamp(p.d, -6.6, 6.6);
+    let best = null, bestScore = -1e9;
+    for (const d of COURSES) {
+      if (Math.abs(d - pc.d) > LANE_W + 0.6) continue;            // となりまで
+      // そのコースの前方の空き（プレイヤーは除く。プレイヤーに近づくのが目的なので）
+      let free = 150;
+      for (const o of this.vehicles) {
+        if (o === pc || o === p) continue;
+        if (Math.abs(o.d - d) > (o.W + pc.W) / 2 + 0.3) continue;
+        const g = o.s - pc.s - (o.L + pc.L) / 2;
+        if (g > -2 && g < free) free = Math.max(0, g) - (pc.v - o.v) * 1.2;
       }
+      const toPlayer = Math.abs(d - want);
+      let score = Math.min(free, 120) - toPlayer * (dist < 60 ? 9 : 3) - (Math.abs(d) > 5 ? 6 : 0);
+      if (Math.abs(d - pc.d) < 0.3) score += 4;                    // 今のコースを少しひいき（ふらつき防止）
+      // 移る先が安全か（パトカーなので幅寄せ気味にせまい余裕で入る）
+      if (Math.abs(d - pc.d) >= 0.3 && !this.laneFree(pc, d, 4, 8)) continue;
+      if (score > bestScore) { bestScore = score; best = d; }
+    }
+    // プレイヤーのすぐ近くでは、プレイヤーの横位置にぴったり合わせる
+    if (Math.abs(dist) < 30 && Math.abs(pc.d - want) > 0.5 && Math.abs(want - pc.d) <= LANE_W + 0.6 && this.laneFree(pc, want, 3, 6)) best = want;
+    if (best !== null && Math.abs(best - pc.d) > 0.3) {
+      this.startLaneChange(pc, best, Math.max(0.6, Math.abs(best - pc.d) / 4));
+      pc.lane = Math.abs(best) > 5.3 ? -1 : this.nearestLane(best);
     }
   }
 
@@ -476,14 +508,23 @@ export class Game {
       const top = Math.max(150, p.def.topSpeed * 1.04) * KMH;
       // 遠いときは全開、近づいたらプレイヤーの速度に合わせて真後ろにつく
       const gapBehind0 = dist - (pc.L + p.L) / 2;
-      if (dist > 70) pc.desired = top * 1.06;
-      else if (gapBehind0 > -2) pc.desired = THREE.MathUtils.clamp(p.v + (gapBehind0 - 2.5) * 1.6, 0, top * 1.06);
-      else pc.desired = Math.max(0, p.v - 25 * KMH);   // 追い越してしまったら減速して後ろに戻る
+      if (dist > 200) pc.desired = top * 1.2;          // 引き離されたら強めに追い上げる
+      else if (dist > 70) pc.desired = top * 1.08;
+      else if (gapBehind0 > -2) pc.desired = THREE.MathUtils.clamp(p.v + (gapBehind0 - 2.5) * 1.6, 0, top * 1.08);
+      else {
+        // 前に出てしまったら、プレイヤーの前をふさいで少し遅く走る（後ろに下がりすぎない）
+        const gapAhead = -dist - (pc.L + p.L) / 2;
+        pc.desired = Math.max(0, p.v + (gapAhead - 6) * 0.8 - 6 * KMH);
+      }
       // 逮捕ゲージ
       const dd = Math.abs(pc.d - p.d);
       const gapBehind = dist - (pc.L + p.L) / 2;
       const close = (gapBehind > -1 && gapBehind < POLICE.arrestRange && dd < 2.8) || (Math.abs(dist) < 5 && dd < 3.2);
+      // 前をふさがれて逃げられないときもゲージがたまる（少しゆっくり）
+      const gapAheadP = -dist - (pc.L + p.L) / 2;
+      const blocked = gapAheadP > -1 && gapAheadP < 9 && dd < 2.4;
       if (close && p.v < pc.v + 8 * KMH) this.arrest += dt / POLICE.arrestTime;
+      else if (blocked) this.arrest += dt / (POLICE.arrestTime * 1.6);
       else this.arrest = Math.max(0, this.arrest - dt * 0.3);
       if (this.arrest >= 1) { this.gameOver('arrest'); return; }
       if (dist > POLICE.escapeDist) this.endChase('escape');
@@ -505,6 +546,28 @@ export class Game {
     this.hud.flash(why === 'escape' ? '😎 パトカーを振り切った！' : '😮‍💨 パトカーが追跡をあきらめた', 'good');
   }
 
+  // 車が斜めを向いているぶん、当たり判定の箱を広げる
+  extents(v) {
+    const c = Math.abs(Math.cos(v.psi || 0)), sn = Math.abs(Math.sin(v.psi || 0));
+    return { hl: v.L / 2 * c + v.W / 2 * sn, hw: v.W / 2 * c + v.L / 2 * sn };
+  }
+
+  // プレイヤーと各車が「最後に離れていたとき、どちら向きに離れていたか」を覚えておく
+  rememberSeparation() {
+    const p = this.player, ep = this.extents(p);
+    for (const o of this.vehicles) {
+      if (o === p) continue;
+      const eo = this.extents(o);
+      const ds = o.s - p.s, dd = o.d - p.d;
+      const gs = Math.abs(ds) - (ep.hl + eo.hl), gd = Math.abs(dd) - (ep.hw + eo.hw);
+      if (gs > 0.3 || gd > 0.3) o.touching = false;   // 30cm 以上離れたら「離れた」とみなす
+      if (gs >= 0 || gd >= 0) {
+        const axis = gs >= 0 && gd >= 0 ? (gs / (p.L + o.L) > gd / (p.W + o.W) ? 's' : 'd') : gs >= 0 ? 's' : 'd';
+        o.sepMem = { axis, sgnS: Math.sign(ds) || 1, sgnD: Math.sign(dd) || 1 };
+      }
+    }
+  }
+
   collisions(dt) {
     const p = this.player;
     // 何台かに同時に当たったときの押し合いを解消するため、数回くり返す
@@ -517,6 +580,7 @@ export class Game {
       if (!any) break;
     }
     this.separateNPCs();
+    this.rememberSeparation();
     if (this.sideCD) this.sideCD = Math.max(0, this.sideCD - dt);
     if (this.rearCD) this.rearCD = Math.max(0, this.rearCD - dt);
   }
@@ -542,15 +606,21 @@ export class Game {
 
   resolvePlayerHit(p, o, effects) {
     const ds = o.s - p.s, dd = o.d - p.d;
-    const ox = (o.L + p.L) / 2 - Math.abs(ds);
-    const oy = (o.W + p.W) / 2 - Math.abs(dd);
+    const ep = this.extents(p), eo = this.extents(o);
+    const sumL = ep.hl + eo.hl, sumW = ep.hw + eo.hw;
+    const ox = sumL - Math.abs(ds);
+    const oy = sumW - Math.abs(dd);
     if (ox <= 0 || oy <= 0) return false;
     const massP = p.def.armor, massO = o.def.armor;
-    const { axis, sgnS, sgnD } = this.collisionAxis(p, o);
+    // 向きは「最後に離れていたときの位置関係」で決める（めり込んでも反対側へ抜けない）
+    const { axis, sgnS, sgnD } = o.sepMem || this.collisionAxis(p, o);
+    // ぶつかった瞬間だけ衝突として数える（くっついて押しているあいだは数えない）
+    const firstTouch = !o.touching;
+    o.touching = true;
     if (axis === 's') {
       // 前後の衝突（sgnS>0 なら相手が前）
       const front = sgnS > 0;
-      const pen = (o.L + p.L) / 2 - sgnS * ds;   // 正しい向きで測っためり込み量
+      const pen = sumL - sgnS * ds;   // 正しい向きで測っためり込み量
       const sep = pen + 0.05;
       p.s -= sgnS * sep * 0.7; o.s += sgnS * sep * 0.3;
       const rel = front ? p.v - o.v : o.v - p.v;
@@ -559,7 +629,7 @@ export class Game {
         const vp = p.v, vo = o.v;
         p.v = Math.max(0, front ? vp - rel * k * 1.1 : vp + rel * k * 0.9);
         o.v = Math.max(0, front ? vo + rel * (1 - k) * 0.9 : vo - rel * (1 - k) * 1.1);
-        if (effects && rel > 1.5 && !this.rearCD) {
+        if (effects && rel > 1.5 && !this.rearCD && (firstTouch || rel > 4)) {
           this.rearCD = 0.5;
           this.hit(Math.min(40, rel * 2.2), 1);
           this.sound.crash(rel / 10);
@@ -572,7 +642,7 @@ export class Game {
       if (o.laneT !== undefined && o.laneT < 1) { o.laneFrom = o.laneTo = o.d; o.laneT = 1; }
     } else {
       // 横の接触（sgnD>0 なら相手が右）
-      const pen = (o.W + p.W) / 2 - sgnD * dd;
+      const pen = sumW - sgnD * dd;
       const sep = pen + 0.05;
       // ガードレールに押しつけられているときは、相手の方を全部押し戻す
       const lim = RAIL - 0.2 - p.W / 2;
@@ -585,7 +655,7 @@ export class Game {
       const latV = Math.abs(p.v * Math.sin(p.psi));
       if (Math.sign(p.psi) === sgnD) p.psi *= -0.3;
       p.v *= 0.97;
-      if (effects && !this.sideCD) {
+      if (effects && !this.sideCD && (firstTouch || latV > 3)) {
         this.hit(1.5 + latV * 2.5, 2);
         this.sound.crash(0.4);
         this.sideCD = 0.4;

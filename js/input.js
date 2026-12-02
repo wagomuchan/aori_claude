@@ -29,10 +29,12 @@ export class Input {
     const knob = root.querySelector('#steer-knob');
     const base = root.querySelector('#steer-base');
     let ox = 0;
+    // iPhone の Safari では指を離した通知が届かないことがあるので、
+    // 新しい指が触れたら、いつでもその指に乗りかえる（前の指の情報が残って固まるのを防ぐ）
     zone.addEventListener('pointerdown', e => {
-      if (this.steerPointer !== null) return;
+      e.preventDefault();
       this.steerPointer = e.pointerId;
-      zone.setPointerCapture(e.pointerId);
+      try { zone.setPointerCapture(e.pointerId); } catch (err) { }
       ox = e.clientX;
       const r = zone.getBoundingClientRect();
       base.style.left = (e.clientX - r.left) + 'px';
@@ -57,15 +59,24 @@ export class Input {
     zone.addEventListener('pointermove', move);
     zone.addEventListener('pointerup', up);
     zone.addEventListener('pointercancel', up);
+    zone.addEventListener('lostpointercapture', up);
+    // 念のため、画面のどこで指が離れても拾う
+    addEventListener('pointerup', up);
+    addEventListener('pointercancel', up);
+    // Safari の長押しメニュー・選択・スクロールを止める
+    for (const ev of ['touchstart', 'touchmove']) zone.addEventListener(ev, e => e.preventDefault(), { passive: false });
+    zone.addEventListener('contextmenu', e => e.preventDefault());
 
     const hold = (id, key) => {
       const el = root.querySelector(id);
-      const on = e => { e.preventDefault(); this.touch[key] = true; el.classList.add('down'); el.setPointerCapture && el.setPointerCapture(e.pointerId); };
+      const on = e => { e.preventDefault(); this.touch[key] = true; el.classList.add('down'); try { el.setPointerCapture(e.pointerId); } catch (err) { } };
       const off = e => { this.touch[key] = false; el.classList.remove('down'); };
       el.addEventListener('pointerdown', on);
       el.addEventListener('pointerup', off);
       el.addEventListener('pointercancel', off);
       el.addEventListener('lostpointercapture', off);
+      el.addEventListener('contextmenu', e => e.preventDefault());
+      for (const ev of ['touchstart', 'touchmove']) el.addEventListener(ev, e => e.preventDefault(), { passive: false });
     };
     hold('#btn-gas', 'throttle');
     hold('#btn-brake', 'brake');
